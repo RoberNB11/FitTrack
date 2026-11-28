@@ -77,7 +77,8 @@ button{border:none;border-radius:10px;padding:11px 16px;font-weight:700;font-siz
 <button data-tab="medidas"><span class="ic">📏</span>Medidas</button>
 </nav>
 <script>
-let state={workouts:[],measurements:[],goals:[],routines:[],cardio:[],groups:[]};
+let state={workouts:[],measurements:[],goals:[],routines:[],cardio:[],groups:[],plans:[]};
+let pendingPlanDay=null,rExInput='',rGroupInput='',activePlan=null,draftPlan={nombre:'',dias:[],siguiente:0},editingPlanId=null;
 let routineAdd=null,groupSession=null,groupDraft=null,groupAdd=null,rGroupDraft=null;
 let currentTab='entrenar',charts={},db=null,useDb=false,entrenarModo='fuerza';
 let draftCardio={tipo:'correr',fecha:today(),km:'',tiempo:'',largos:'',sets:'',tiempoSet:'',esfuerzo:'70'};
@@ -138,6 +139,7 @@ async function loadAll(){
   state.routines=await getAll('routines');
   state.cardio=await getAll('cardio');
   state.groups=await getAll('groups');
+  state.plans=await getAll('plans');
 }
 
 function drawChart(id,labels,data,label,color){
@@ -545,7 +547,7 @@ function renderEntrenar(){
   }).join(''):`<div class="empty">${filtered?'Aún no hay registros de este ejercicio':'Aún no hay entrenamientos registrados'}</div>`;
   const doneCount=activeRoutine?activeRoutine.ejercicios.filter(routineItemDone).length:0;
   const routineBanner=activeRoutine?`<div class="card" style="border-color:var(--accent)">
-    <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Rutina: ${activeRoutine.nombre}</h2><div style="display:flex;gap:8px;align-items:center"><span class="pill">${doneCount}/${activeRoutine.ejercicios.length} hoy</span><button class="btn-ghost btn-sm" onclick="exitRoutine()">Salir</button></div></div>
+    <div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Rutina: ${activeRoutine.nombre}${(()=>{const pl=activePlan&&planById(activePlan.id);return pl?`<span style="display:block;font-size:11px;font-weight:500;text-transform:none;color:var(--sub);margin-top:2px">📅 ${escHtml(pl.nombre)} · Día ${activePlan.dia+1}/${pl.dias.length}</span>`:'';})()}</h2><div style="display:flex;gap:8px;align-items:center"><span class="pill">${doneCount}/${activeRoutine.ejercicios.length} hoy</span><button class="btn-ghost btn-sm" onclick="exitRoutine()">Salir</button></div></div>
     <div style="margin-top:6px">${activeRoutine.ejercicios.map(it=>{
       if(isGroupItem(it)){
         const g=groupOfItem(it);if(!g)return '';
@@ -578,10 +580,14 @@ function renderEntrenar(){
         <div class="progress" style="height:6px;margin-top:5px"><div style="width:${pctBar}%;background:${col}"></div></div>
         <div style="font-size:10px;color:var(--sub);margin-top:3px">${sessions.length} sesiones · mejor ${best||'—'}kg${last?' · '+last.sets.length+' series':''}</div></div>`;
     }).join('')}</div>
+    ${(()=>{const pl=activePlan&&activePlan.done&&planById(activePlan.id);if(!pl)return '';return `<div style="margin-top:10px;padding:8px 10px;border-radius:10px;background:var(--card2);font-size:12px;color:var(--sub)">✓ Día completado. Próximo día: <b>${escHtml(planDayLabel(pl,Math.min(pl.siguiente||0,pl.dias.length-1)))}</b></div>`;})()}
     ${routineAdd?`<div style="margin-top:10px"><div class="row"><input id="rAddInput" autocomplete="off" placeholder="Buscar o escribir ejercicio nuevo" value="${escHtml(routineAdd.q)}" oninput="onRAddInput(this.value)" onkeydown="if(event.key==='Enter'){event.preventDefault();addToActiveRoutine(routineAdd.q)}"><button class="btn-ghost btn-sm" style="flex:0 0 auto" onclick="addToActiveRoutine(routineAdd.q)">Añadir</button></div><div id="rAddChips" class="tag-row" style="margin-top:8px;max-height:110px;overflow-y:auto">${rAddChipsHtml()}</div></div>`:''}
     <button class="btn-ghost btn-sm" style="width:100%;margin-top:8px" onclick="routineAdd=routineAdd?null:{q:''};renderEntrenar();setTimeout(()=>{const e=document.getElementById('rAddInput');if(e)e.focus();},50)">${routineAdd?'Cerrar':'+ Añadir ejercicio a la rutina'}</button></div>`:'';
   const modoToggle=`<div class="tag-row" style="margin-bottom:10px"><span class="tag ${entrenarModo==='fuerza'?'active':''}" onclick="entrenarModo='fuerza';render()">🏋️ Fuerza</span><span class="tag ${entrenarModo==='cardio'?'active':''}" onclick="entrenarModo='cardio';render()">🏃 Cardio</span></div>`;
-  const topBar=fixed?'':onboardingCard()+modoToggle;
+  if(activePlan&&!activePlan.done&&activeRoutine&&activeRoutine.ejercicios.length&&activeRoutine.ejercicios.every(routineItemDone)){
+    activePlan.done=true;completePlanDay(activePlan.id,activePlan.dia).then(()=>render());
+  }
+  const topBar=fixed?'':onboardingCard()+planCard()+modoToggle;
   if(entrenarModo==='cardio'&&!inGroup2){main.innerHTML=topBar+routineBanner+renderCardioForm(!!activeRoutine);return;}
   const formTitle=editingWorkoutId?(fixed?'Editar registro':'Editar ejercicio'):(fixed||selEx?'Nuevo registro':'Nuevo ejercicio');
   const sg=inGroup2?currentGroup():null;
@@ -630,6 +636,29 @@ function renderEntrenar(){
 }
 
 // ---------- RUTINAS ----------
+function rGroupFree(v){
+  const n=findExercise(v)||(v||'').trim();if(!n)return;
+  const e=rGroupDraft.ejercicios;
+  if(!e.some(x=>norm(x)===norm(n))){
+    if(e.length>=GTIPOS[rGroupDraft.tipo].max){alert('Una '+gLabel(rGroupDraft.tipo).toLowerCase()+' admite como máximo '+GTIPOS[rGroupDraft.tipo].max+' ejercicios');return;}
+    e.push(n);
+  }
+  rGroupInput='';renderRutinas();setTimeout(()=>{const x=document.getElementById('rgIn');if(x)x.focus();},50);
+}
+function addRoutineExFree(v){
+  const n=findExercise(v)||(v||'').trim();if(!n)return;
+  if(!draftRoutine.ejercicios.some(x=>norm(x)===norm(n)))draftRoutine.ejercicios.push(n);
+  rExInput='';renderRutinas();setTimeout(()=>{const x=document.getElementById('rExIn');if(x)x.focus();},50);
+}
+function onPlanDayRoutine(i,v){
+  if(v==='__new__'){
+    pendingPlanDay=i;editingRoutineId=null;
+    draftRoutine={nombre:draftPlan.dias[i].nombre||'',ejercicios:[]};
+    renderRutinas();main.scrollTop=0;window.scrollTo(0,0);
+    return;
+  }
+  draftPlan.dias[i].routineId=v;
+}
 function openRGroup(){rGroupDraft={tipo:'biserie',nombre:'',ejercicios:[]};renderRutinas();}
 function rGroupToggle(n){
   const e=rGroupDraft.ejercicios,i=e.indexOf(n),max=GTIPOS[rGroupDraft.tipo].max;
@@ -666,7 +695,9 @@ function saveRoutine(){
     else{const arr=lsGetAll('routines').map(r=>r.id===editingRoutineId?{...r,...data}:r);lsSetAll('routines',arr);editingRoutineId=null;draftRoutine={nombre:'',ejercicios:[]};loadAll().then(render);}
     return;
   }
-  addDoc('routines',{...data,fecha:today()}).then(async()=>{draftRoutine={nombre:'',ejercicios:[]};await loadAll();render();});
+  addDoc('routines',{...data,fecha:today()}).then(async(id)=>{
+    if(pendingPlanDay!=null&&draftPlan.dias[pendingPlanDay])draftPlan.dias[pendingPlanDay].routineId=id;
+    pendingPlanDay=null;draftRoutine={nombre:'',ejercicios:[]};await loadAll();render();});
 }
 function editRoutine(id){
   const r=state.routines.find(x=>x.id===id);if(!r)return;
@@ -677,22 +708,80 @@ function delRoutine(id){
   if(activeRoutine&&activeRoutine.id===id)activeRoutine=null;
   delDoc('routines',id).then(async()=>{await loadAll();render();});
 }
-function startRoutine(id){
+function startRoutine(id,keepPlan){
   const r=state.routines.find(x=>x.id===id);if(!r)return;
+  if(!keepPlan)activePlan=null;
   activeRoutine=r;editingWorkoutId=null;
   draftDate=today();draftCardio.fecha=today();
   const first=r.ejercicios.find(it=>!routineItemDone(it))||r.ejercicios[0];
   if(first)applyRoutineItem(first);
   setTab('entrenar');
 }
+function planById(id){return state.plans.find(p=>p.id===id)||null;}
+function planDayLabel(p,i){const d=p.dias[i];if(!d)return '';const r=state.routines.find(x=>x.id===d.routineId);return d.nombre||(r?r.nombre:'Día '+(i+1));}
+async function completePlanDay(pid,dia){
+  const p=planById(pid);if(!p)return;
+  await updateDoc('plans',pid,{siguiente:(dia+1)%p.dias.length,ultima:today()});
+  await loadAll();
+}
+function startPlanDay(pid,i){
+  const p=planById(pid);if(!p)return;
+  const d=p.dias[i];if(!d||!state.routines.some(r=>r.id===d.routineId)){alert('La rutina de este día ya no existe. Edita el plan y elige otra.');return;}
+  activePlan={id:pid,dia:i,done:false};
+  startRoutine(d.routineId,true);
+}
+function startPlanNext(pid){const p=planById(pid);if(!p)return;startPlanDay(pid,Math.min(p.siguiente||0,p.dias.length-1));}
+function planCard(){
+  const ps=state.plans.filter(p=>p.dias&&p.dias.length);
+  if(!ps.length)return '';
+  return ps.map(p=>{
+    const i=Math.min(p.siguiente||0,p.dias.length-1);
+    return `<div class="card" style="border-color:var(--accent);border-left:5px solid var(--accent)"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><div><div style="font-size:11px;color:var(--sub)">📅 ${escHtml(p.nombre)} · Día ${i+1}/${p.dias.length}</div><div class="cur" style="font-size:16px;margin-top:2px">Hoy toca: ${escHtml(planDayLabel(p,i))}</div></div><button class="btn-primary" style="width:auto;margin:0;padding:8px 14px" onclick="startPlanNext('${p.id}')">Empezar</button></div></div>`;
+  }).join('');
+}
 function exitRoutine(){
+  if(activePlan&&!activePlan.done&&activeRoutine&&activeRoutine.ejercicios.some(routineItemDone)){
+    const pl=planById(activePlan.id);
+    if(pl&&confirm('¿Dar el día «'+planDayLabel(pl,activePlan.dia)+'» como completado y pasar al siguiente?')){completePlanDay(activePlan.id,activePlan.dia).then(()=>render());}
+  }
+  activePlan=null;
   activeRoutine=null;routineAdd=null;editingWorkoutId=null;groupSession=null;groupDraft=null;groupAdd=null;
   entrenarModo='fuerza';draftEx='';draftDate=today();draftSets=[{peso:'',reps:'',esfuerzo:'80'}];
   render();
 }
+function addPlanDay(){
+  draftPlan.dias.push({nombre:'',routineId:state.routines[0]?state.routines[0].id:''});renderRutinas();
+}
+function setPlanDayRoutine(i,id){draftPlan.dias[i].routineId=id;}
+function movePlanDay(i,d){
+  const j=i+d;if(j<0||j>=draftPlan.dias.length)return;
+  const a=draftPlan.dias;[a[i],a[j]]=[a[j],a[i]];
+  if(draftPlan.siguiente===i)draftPlan.siguiente=j;else if(draftPlan.siguiente===j)draftPlan.siguiente=i;
+  renderRutinas();
+}
+function removePlanDay(i){
+  draftPlan.dias.splice(i,1);
+  if(draftPlan.siguiente>=draftPlan.dias.length)draftPlan.siguiente=0;
+  renderRutinas();
+}
+function savePlan(){
+  if(!draftPlan.nombre.trim()){alert('Ponle un nombre al plan (por ejemplo «Tirón-Empuje-Pierna»)');return;}
+  if(!draftPlan.dias.length){alert('Añade al menos un día');return;}
+  const miss=draftPlan.dias.findIndex(d=>!d.routineId);
+  if(miss>-1){alert('Elige o crea una rutina para el Día '+(miss+1));return;}
+  const data={nombre:draftPlan.nombre.trim(),dias:draftPlan.dias.map(d=>({nombre:(d.nombre||'').trim(),routineId:d.routineId})),siguiente:Math.min(draftPlan.siguiente,draftPlan.dias.length-1)};
+  const done=async()=>{editingPlanId=null;draftPlan={nombre:'',dias:[],siguiente:0};await loadAll();render();};
+  if(editingPlanId)updateDoc('plans',editingPlanId,data).then(done);
+  else addDoc('plans',{...data,fecha:today()}).then(done);
+}
+function editPlan(id){const p=planById(id);if(!p)return;editingPlanId=id;draftPlan={nombre:p.nombre,dias:p.dias.map(d=>({...d})),siguiente:p.siguiente||0};renderRutinas();}
+function cancelEditPlan(){editingPlanId=null;draftPlan={nombre:'',dias:[],siguiente:0};renderRutinas();}
+function delPlan(id){const p=planById(id);if(!p||!confirm('¿Eliminar el plan «'+p.nombre+'»? Tus rutinas diarias se conservan.'))return;if(activePlan&&activePlan.id===id)activePlan=null;delDoc('plans',id).then(async()=>{await loadAll();render();});}
 function renderRutinas(){
   const names=exerciseNames();
-  const picker=names.length?names.map(n=>`<span class="tag ${draftRoutine.ejercicios.includes(n)?'active':''}" onclick="toggleRoutineEx('${n.replace(/'/g,"\\'")}')">${n}</span>`).join(''):'<span class="empty">Registra algún ejercicio de fuerza primero en Entrenar</span>';
+  const allNames=[...new Set([...names,...draftRoutine.ejercicios.filter(x=>!isCardioItem(x)&&!isGroupItem(x))])];
+  const picker=allNames.map(n=>`<span class="tag ${draftRoutine.ejercicios.includes(n)?'active':''}" data-n="${escHtml(n)}" onclick="toggleRoutineEx(this.dataset.n)">${escHtml(n)}</span>`).join('');
+  const freeInput=`<div class="row" style="margin-top:6px"><input id="rExIn" autocomplete="off" placeholder="Escribe un ejercicio (nuevo o ya registrado)" value="${escHtml(rExInput)}" oninput="rExInput=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();addRoutineExFree(rExInput)}"><button class="btn-ghost btn-sm" style="flex:0 0 auto" onclick="addRoutineExFree(rExInput)">Añadir</button></div>`;
   const cardioPicker=['correr','natacion','comba'].map(t=>{const key='cardio:'+t;return `<span class="tag ${draftRoutine.ejercicios.includes(key)?'active':''}" onclick="toggleRoutineEx('${key}')">${cardioIcon(t)} ${cardioNombre(t)}</span>`;}).join('');
   const gPicker=state.groups.map(g=>`<span class="tag ${draftRoutine.ejercicios.includes('group:'+g.id)?'active':''}" onclick="toggleRoutineEx('group:${g.id}')">🔗 ${escHtml(g.nombre)} · ${gLabel(g.tipo)}</span>`).join('');
   const rGroupHtml=rGroupDraft?`<div style="margin:8px 0 4px;padding:12px;border-radius:12px;border:1px solid var(--accent);background:var(--card2)">
@@ -700,20 +789,34 @@ function renderRutinas(){
     <div class="tag-row" style="margin:8px 0">${Object.keys(GTIPOS).map(t=>`<span class="tag ${rGroupDraft.tipo===t?'active':''}" onclick="rGroupTipo('${t}')">${GTIPOS[t].n}</span>`).join('')}</div>
     <label style="margin-top:4px">Nombre (obligatorio)</label><input placeholder="Ej. Congestión" value="${escHtml(rGroupDraft.nombre)}" oninput="rGroupDraft.nombre=this.value">
     <label style="margin-top:10px">Ejercicios (${rGroupDraft.ejercicios.length}/${GTIPOS[rGroupDraft.tipo].max})</label>
-    <div class="tag-row">${names.length?names.map(n=>`<span class="tag ${rGroupDraft.ejercicios.includes(n)?'active':''}" data-n="${escHtml(n)}" onclick="rGroupToggle(this.dataset.n)">${escHtml(n)}</span>`).join(''):'<span class="empty">Registra ejercicios en Entrenar primero, o crea la serie desde Entrenar</span>'}</div>
+    <div class="tag-row">${[...new Set([...names,...rGroupDraft.ejercicios])].map(n=>`<span class="tag ${rGroupDraft.ejercicios.includes(n)?'active':''}" data-n="${escHtml(n)}" onclick="rGroupToggle(this.dataset.n)">${escHtml(n)}</span>`).join('')}</div>
+    <div class="row" style="margin-top:6px"><input id="rgIn" autocomplete="off" placeholder="Escribe un ejercicio (nuevo o ya registrado)" value="${escHtml(rGroupInput)}" oninput="rGroupInput=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();rGroupFree(rGroupInput)}"><button class="btn-ghost btn-sm" style="flex:0 0 auto" onclick="rGroupFree(rGroupInput)">Añadir</button></div>
     <div class="row"><button class="btn-primary" onclick="createRGroup()">Crear y añadir a la rutina</button><button class="btn-ghost" style="margin-top:14px" onclick="rGroupDraft=null;renderRutinas()">Cancelar</button></div></div>`
     :`<button class="btn-ghost btn-sm" style="width:100%;margin-top:4px" onclick="openRGroup()">+ Crear biserie, triserie o superserie</button>`;
+  const rOpts=sel=>state.routines.map(r=>`<option value="${r.id}" ${r.id===sel?'selected':''}>${escHtml(r.nombre)}</option>`).join('');
+  const planBuilder=`<div class="card"><h2>${editingPlanId?'Editar plan semanal':'Nuevo plan semanal'}</h2>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:6px">Une tus rutinas diarias en orden (por ejemplo Tirón · Empuje · Pierna). Al entrenar, la app empieza por el día que marques y cada vez te propone el siguiente.</div>
+    <label>Nombre del plan</label><input placeholder="Ej. Tirón-Empuje-Pierna, Weider..." value="${escHtml(draftPlan.nombre)}" oninput="draftPlan.nombre=this.value">
+    ${draftPlan.dias.map((d,i)=>`<div style="margin-top:10px;padding:10px;border-radius:12px;background:var(--card2);${draftPlan.siguiente===i?'border-left:4px solid var(--accent)':''}">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b style="font-size:13px">Día ${i+1}</b><span style="display:flex;gap:4px"><button class="btn-ghost btn-sm" onclick="movePlanDay(${i},-1)">↑</button><button class="btn-ghost btn-sm" onclick="movePlanDay(${i},1)">↓</button><button class="btn-ghost btn-sm" onclick="removePlanDay(${i})">✕</button></span></div>
+      <input style="margin-top:6px" placeholder="Nombre del día (opcional)" value="${escHtml(d.nombre)}" oninput="draftPlan.dias[${i}].nombre=this.value">
+      <select style="margin-top:6px" onchange="onPlanDayRoutine(${i},this.value)"><option value="" ${d.routineId?'':'selected'} disabled>Elige una rutina…</option>${rOpts(d.routineId)}<option value="__new__">➕ Crear rutina nueva para este día</option></select>
+      <div class="tag-row" style="margin:8px 0 0"><span class="tag ${draftPlan.siguiente===i?'active':''}" onclick="draftPlan.siguiente=${i};renderRutinas()">${draftPlan.siguiente===i?'▶ Empiezas por este día':'Empezar por este día'}</span></div></div>`).join('')}
+    <button class="btn-ghost btn-sm" style="width:100%;margin-top:10px" onclick="addPlanDay()">+ Añadir día</button>
+    <div class="row"><button class="btn-primary" onclick="savePlan()">${editingPlanId?'Guardar cambios':'Guardar plan'}</button>${editingPlanId?'<button class="btn-ghost" style="margin-top:14px" onclick="cancelEditPlan()">Cancelar</button>':''}</div></div>`;
+  const plansList=state.plans.length?`<div class="card"><h2>Tus planes semanales</h2>${state.plans.map(p=>{const nx=Math.min(p.siguiente||0,p.dias.length-1);return `<div class="item" style="display:block"><div style="display:flex;justify-content:space-between;align-items:center;gap:6px"><b>${escHtml(p.nombre)}</b><div style="display:flex;gap:6px"><button class="btn-ghost btn-sm" onclick="startPlanNext('${p.id}')">Entrenar</button><button class="btn-ghost btn-sm" onclick="editPlan('${p.id}')">Editar</button><button class="btn-ghost btn-sm" onclick="delPlan('${p.id}')">✕</button></div></div>${p.dias.map((d,i)=>{const r=state.routines.find(x=>x.id===d.routineId);return `<div style="padding:6px 0;border-top:1px solid var(--border);font-size:12px;cursor:pointer;display:flex;justify-content:space-between;gap:8px" onclick="startPlanDay('${p.id}',${i})"><span class="${i===nx?'cur':''}">${i===nx?'▶ ':''}${i+1}. ${escHtml(planDayLabel(p,i))}</span><span style="color:var(--sub)">${r?escHtml(r.nombre):'rutina eliminada'}</span></div>`;}).join('')}</div>`;}).join('')}</div>`:'';
   const groupsList=state.groups.length?`<div class="card"><h2>Series agrupadas</h2>${state.groups.map(g=>`<div class="item"><div><b>${escHtml(g.nombre)}</b> <span class="pill">${gLabel(g.tipo)}</span><div style="font-size:12px;color:var(--sub);margin-top:3px">${g.ejercicios.map(escHtml).join(' + ')}</div></div><button class="btn-ghost btn-sm" onclick="delGroupUi('${g.id}')">✕</button></div>`).join('')}</div>`:'';
   const listHtml=state.routines.length?state.routines.map(r=>`<div class="item" style="display:block">
     <div style="display:flex;justify-content:space-between;align-items:center"><b>${r.nombre}</b><div style="display:flex;gap:6px"><button class="btn-ghost btn-sm" onclick="startRoutine('${r.id}')">Empezar</button><button class="btn-ghost btn-sm" onclick="editRoutine('${r.id}')">Editar</button><button class="btn-ghost btn-sm" onclick="delRoutine('${r.id}')">✕</button></div></div>
     <div class="tag-row" style="margin-top:6px">${r.ejercicios.map(n=>{if(isGroupItem(n)){const g=groupOfItem(n);return g?`<div style="flex-basis:100%;border-left:4px solid var(--accent);background:var(--card2);border-radius:10px;padding:6px 10px"><span style="font-size:11px;font-weight:700;letter-spacing:.04em">🔗 ${gLabel(g.tipo).toUpperCase()} · ${escHtml(g.nombre)}</span><div style="font-size:12px;color:var(--sub);margin-top:2px">${g.ejercicios.map(escHtml).join(' + ')}</div></div>`:'';}return `<span class="pill">${routineItemLabel(n)}</span>`;}).join('')}</div></div>`).join(''):'<div class="empty">Aún no tienes rutinas</div>';
   main.innerHTML=`<div class="card"><h2>${editingRoutineId?'Editar rutina':'Nueva rutina'}</h2>
     <label>Nombre</label><input placeholder="Ej. Empuje, Pierna día A..." value="${draftRoutine.nombre}" oninput="draftRoutine.nombre=this.value">
-    <label style="margin-top:12px">Fuerza</label><div class="tag-row">${picker}</div>
+    ${pendingPlanDay!=null?`<div style="margin:8px 0;padding:8px 10px;border-radius:10px;background:var(--card2);font-size:12px;color:var(--sub)">Esta rutina se asignará al <b>Día ${pendingPlanDay+1}</b> de tu plan semanal al guardarla. <a href="#" style="color:var(--accent-text)" onclick="pendingPlanDay=null;draftRoutine={nombre:'',ejercicios:[]};renderRutinas();return false">Cancelar</a></div>`:''}
+    <label style="margin-top:12px">Fuerza</label><div class="tag-row">${picker}</div>${freeInput}
     <label>Cardio</label><div class="tag-row">${cardioPicker}</div>
     <label>Series agrupadas</label><div class="tag-row">${gPicker}</div>${rGroupHtml}
     <div class="row"><button class="btn-primary" onclick="saveRoutine()">${editingRoutineId?'Guardar cambios':'Guardar rutina'}</button>${editingRoutineId?'<button class="btn-ghost" style="margin-top:14px" onclick="cancelEditRoutine()">Cancelar</button>':''}</div></div>
-    <div class="card"><h2>Tus rutinas</h2>${listHtml}</div>${groupsList}`;
+    <div class="card"><h2>Tus rutinas</h2>${listHtml}</div>${groupsList}${planBuilder}${plansList}`;
 }
 
 // ---------- PROGRESO ----------
