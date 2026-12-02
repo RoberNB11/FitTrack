@@ -13,9 +13,13 @@
 html,body{height:100%}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;overflow:hidden}
-header{flex:0 0 auto;padding:14px 18px 10px;background:var(--bg);border-bottom:1px solid var(--border)}
+header{position:relative;flex:0 0 auto;padding:14px 18px 10px;background:var(--bg);border-bottom:1px solid var(--border)}
 h1{font-size:20px;margin:0;font-weight:800;letter-spacing:-.02em}
 .sub{color:var(--sub);font-size:12.5px;margin-top:3px}
+.gear{position:absolute;right:14px;top:12px;background:var(--card2);border:1px solid var(--border);color:var(--text);border-radius:12px;width:40px;height:40px;font-size:19px;cursor:pointer;padding:0}
+#settingsOv{display:none;position:fixed;inset:0;z-index:100;background:rgba(20,12,6,.62);overflow-y:auto;padding:calc(env(safe-area-inset-top,0px) + 16px) 16px 24px}
+#settingsOv .sheet{max-width:520px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:18px}
+.setbtn{width:100%;margin-top:8px}
 main{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;max-width:640px;width:100%;margin:0 auto;padding:16px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:16px;margin-bottom:14px}
 .card h2{font-size:13px;margin:0 0 12px;color:var(--sub);text-transform:uppercase;letter-spacing:.05em;font-weight:700}
@@ -67,7 +71,8 @@ button{border:none;border-radius:10px;padding:11px 16px;font-weight:700;font-siz
 </style>
 </head>
 <body>
-<header><h1>🏋️ FitTrack</h1><div class="sub" id="headerSub">Tu progreso, tu ritmo</div></header>
+<header><h1>🏋️ FitTrack</h1><div class="sub" id="headerSub">Tu progreso, tu ritmo</div><button class="gear" onclick="openSettings()" aria-label="Ajustes" title="Ajustes">⚙️</button></header>
+<div id="settingsOv" onclick="if(event.target===this)closeSettings()"><div class="sheet" id="settingsBody"></div></div>
 <main id="main"></main>
 <nav class="tabbar">
 <button data-tab="entrenar" class="active"><span class="ic">🏋️</span>Entrenar</button>
@@ -97,8 +102,15 @@ function fmtDate(d){try{return new Date(d+'T00:00:00').toLocaleDateString('es-ES
 function exerciseNames(){return [...new Set(state.workouts.map(w=>w.ejercicio))];}
 
 function lsKey(c){return 'fittrack_'+c;}
-function lsGetAll(c){try{return JSON.parse(localStorage.getItem(lsKey(c))||'[]');}catch(e){return [];}}
-function lsSetAll(c,arr){try{localStorage.setItem(lsKey(c),JSON.stringify(arr));}catch(e){}}
+function lsGetAll(c){
+  try{return JSON.parse(localStorage.getItem(lsKey(c))||'[]');}
+  catch(e){
+    // Datos ilegibles: guardo una copia del texto original para no perderlos al sobrescribir
+    try{const raw=localStorage.getItem(lsKey(c));if(raw)localStorage.setItem(lsKey(c)+'_corrupta',raw);}catch(_){}
+    return [];
+  }
+}
+function lsSetAll(c,arr){try{localStorage.setItem(lsKey(c),JSON.stringify(arr));localStorage.setItem('fittrack_init','1');}catch(e){}scheduleMirror();}
 async function getAll(col){
   if(useDb){
     try{
@@ -587,7 +599,7 @@ function renderEntrenar(){
   if(activePlan&&!activePlan.done&&activeRoutine&&activeRoutine.ejercicios.length&&activeRoutine.ejercicios.every(routineItemDone)){
     activePlan.done=true;completePlanDay(activePlan.id,activePlan.dia).then(()=>render());
   }
-  const topBar=fixed?'':onboardingCard()+planCard()+modoToggle;
+  const topBar=fixed?'':onboardingCard()+planCard()+backupCard()+modoToggle;
   if(entrenarModo==='cardio'&&!inGroup2){main.innerHTML=topBar+routineBanner+renderCardioForm(!!activeRoutine);return;}
   const formTitle=editingWorkoutId?(fixed?'Editar registro':'Editar ejercicio'):(fixed||selEx?'Nuevo registro':'Nuevo ejercicio');
   const sg=inGroup2?currentGroup():null;
@@ -1107,14 +1119,140 @@ function renderMedidas(){
   drawChart('chartMed',ordered.map(m=>fmtDate(m.fecha)),ordered.map(m=>m[selectedMedMetric]),metrics.find(x=>x[0]===selectedMedMetric)[1],'#FF7A45');
 }
 
+// ---------- COPIA DE SEGURIDAD, RESPALDO Y AJUSTES ----------
+const COLS=['workouts','measurements','goals','routines','cardio','groups','plans'];
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsPut(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+function hasAnyData(){return COLS.some(c=>lsGetAll(c).length>0);}
+function buildBackup(){const datos={};COLS.forEach(c=>datos[c]=lsGetAll(c));return {app:'FitTrack',version:1,exportado:new Date().toISOString(),datos};}
+// Segundo respaldo automático en IndexedDB (por si el navegador vacía solo el almacenamiento local)
+function idbOpen(){return new Promise((res,rej)=>{try{const r=indexedDB.open('fittrack',1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);}catch(e){rej(e);}});}
+async function idbSave(snap){try{const d=await idbOpen();d.transaction('kv','readwrite').objectStore('kv').put(snap,'snapshot');}catch(e){}}
+async function idbLoad(){try{const d=await idbOpen();return await new Promise(res=>{const q=d.transaction('kv').objectStore('kv').get('snapshot');q.onsuccess=()=>res(q.result||null);q.onerror=()=>res(null);});}catch(e){return null;}}
+let mirrorT=null;
+function scheduleMirror(){if(useDb)return;clearTimeout(mirrorT);mirrorT=setTimeout(()=>{if(hasAnyData())idbSave(buildBackup());},400);}
+async function tryRestoreMirror(){
+  if(useDb||lsGet('fittrack_init')||hasAnyData())return false;
+  const snap=await idbLoad();
+  if(!snap||!snap.datos||!COLS.some(c=>(snap.datos[c]||[]).length))return false;
+  COLS.forEach(c=>lsSetAll(c,Array.isArray(snap.datos[c])?snap.datos[c]:[]));
+  return true;
+}
+function backupCard(){
+  if(!hasAnyData()){
+    if(lsGet('fittrack_init'))return '';
+    return `<div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:10px"><span style="font-size:13px;color:var(--sub)">¿Cambiaste de móvil o tienes una copia de seguridad?</span><button class="btn-ghost btn-sm" onclick="openSettings()">Importar</button></div>`;
+  }
+  const snooze=lsGet('fittrack_backup_snooze')||'';
+  if(snooze&&snooze>today())return '';
+  const last=lsGet('fittrack_last_backup');
+  const days=last?Math.floor((Date.now()-new Date(last+'T00:00:00').getTime())/864e5):999;
+  if(days<14)return '';
+  return `<div class="card" style="border-color:var(--accent)"><b style="font-size:14px">💾 Haz una copia de seguridad</b><div style="font-size:12px;color:var(--sub);margin:4px 0 8px">${last?'Tu última copia fue hace '+days+' días.':'Todavía no has hecho ninguna copia.'} Guárdala en tu móvil o súbela a tu nube: es lo único que garantiza no perder tus datos.</div><div class="row"><button class="btn-primary" onclick="exportData()">Exportar ahora</button><button class="btn-ghost" style="margin-top:14px" onclick="snoozeBackup()">Luego</button></div></div>`;
+}
+function snoozeBackup(){const d=new Date();d.setDate(d.getDate()+3);lsPut('fittrack_backup_snooze',d.toISOString().slice(0,10));render();}
+function exportData(){
+  const b=buildBackup();
+  const blob=new Blob([JSON.stringify(b)],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='fittrack-copia-'+today()+'.json';
+  document.body.appendChild(a);a.click();
+  setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},1500);
+  lsPut('fittrack_last_backup',today());
+  if(document.getElementById('settingsOv').style.display==='block')renderSettings();
+  render();
+}
+let pendingImport=null;
+function openSettings(){pendingImport=null;document.getElementById('settingsOv').style.display='block';renderSettings();}
+function closeSettings(){document.getElementById('settingsOv').style.display='none';pendingImport=null;}
+function countsText(datos){
+  const n=c=>(Array.isArray(datos[c])?datos[c].length:0);
+  return n('workouts')+' entrenamientos · '+n('cardio')+' cardio · '+n('measurements')+' medidas · '+n('goals')+' objetivos · '+n('routines')+' rutinas · '+n('plans')+' planes · '+n('groups')+' series agrupadas';
+}
+function renderSettings(){
+  const el=document.getElementById('settingsBody');
+  const last=lsGet('fittrack_last_backup');
+  let body=`<div style="display:flex;justify-content:space-between;align-items:center"><h2 style="margin:0">Ajustes</h2><button class="btn-ghost btn-sm" onclick="closeSettings()">Cerrar ✕</button></div>`;
+  if(pendingImport){
+    body+=`<h3 style="margin:16px 0 4px;font-size:14px">Copia encontrada</h3>
+      <div style="font-size:12px;color:var(--sub)">${pendingImport.exportado?'Guardada el '+new Date(pendingImport.exportado).toLocaleDateString('es-ES')+'.':''}<br>${countsText(pendingImport.datos)}</div>
+      <button class="btn-primary setbtn" onclick="applyImport('merge')">Combinar con mis datos actuales</button>
+      <div style="font-size:11px;color:var(--sub);margin:4px 0 0">Añade lo que falte y conserva lo que ya tienes.</div>
+      <button class="btn-ghost setbtn" onclick="applyImport('replace')">Reemplazar todo por la copia</button>
+      <div style="font-size:11px;color:var(--sub);margin:4px 0 0">Borra tus datos actuales y deja solo los de la copia.</div>
+      <button class="btn-ghost setbtn" onclick="pendingImport=null;renderSettings()">Cancelar</button>`;
+  }else{
+    body+=`<h3 style="margin:16px 0 4px;font-size:14px">Copia de seguridad</h3>
+      <div style="font-size:12px;color:var(--sub)">Tus datos se guardan solo en este navegador. Si el navegador los borra o cambias de móvil, se pierden. Exporta una copia de vez en cuando.<br>${last?'Última copia: '+new Date(last+'T00:00:00').toLocaleDateString('es-ES')+'.':'Aún no has exportado ninguna copia.'}</div>
+      <button class="btn-primary setbtn" onclick="exportData()">⬇️ Exportar mis datos</button>
+      <button class="btn-ghost setbtn" onclick="document.getElementById('importFile').click()">⬆️ Importar una copia</button>
+      <input id="importFile" type="file" accept=".json,application/json" style="display:none" onchange="importFile(this)">
+      <h3 style="margin:18px 0 4px;font-size:14px">Almacenamiento</h3>
+      <div id="persistStatus" style="font-size:12px;color:var(--sub)">Comprobando…</div>`;
+  }
+  el.innerHTML=body;
+  const ps=document.getElementById('persistStatus');
+  if(ps){
+    try{
+      if(navigator.storage&&navigator.storage.persisted){
+        navigator.storage.persisted().then(ok=>{
+          ps.innerHTML=ok?'✅ El navegador ha marcado tus datos como protegidos contra el borrado automático.':'⚠️ El navegador aún no protege estos datos contra borrados automáticos. Para reducir el riesgo, instala la app: menú ⋮ de Chrome → «Añadir a pantalla de inicio», y úsala desde ese icono. Y exporta copias de vez en cuando.';
+        });
+      }else ps.textContent='Tu navegador no indica el estado de protección. Exporta copias con regularidad.';
+    }catch(e){ps.textContent='';}
+  }
+}
+function importFile(inp){
+  const f=inp.files&&inp.files[0];if(!f)return;
+  const rd=new FileReader();
+  rd.onload=()=>{
+    try{
+      const b=JSON.parse(rd.result);
+      if(!b||typeof b!=='object'||!b.datos||typeof b.datos!=='object')throw new Error('formato');
+      if(!COLS.some(c=>Array.isArray(b.datos[c])&&b.datos[c].length))throw new Error('vacío');
+      pendingImport=b;renderSettings();
+    }catch(e){alert('Este archivo no parece una copia de FitTrack válida (o está vacío).');}
+    inp.value='';
+  };
+  rd.onerror=()=>alert('No se pudo leer el archivo.');
+  rd.readAsText(f);
+}
+async function applyImport(mode){
+  const b=pendingImport;if(!b)return;
+  if(mode==='replace'&&!confirm('Se borrarán tus datos actuales y se sustituirán por los de la copia. ¿Continuar?'))return;
+  // Seguridad: copia automática de lo que hay antes de tocar nada
+  if(hasAnyData())lsPut('fittrack_antes_de_importar',JSON.stringify(buildBackup()));
+  for(const c of COLS){
+    const incoming=(Array.isArray(b.datos[c])?b.datos[c]:[]).filter(x=>x&&typeof x==='object').map(x=>x.id?x:{...x,id:'id'+Date.now()+Math.random().toString(36).slice(2,7)});
+    const existing=lsGetAll(c);
+    let rows;
+    if(mode==='replace')rows=incoming;
+    else{const ids=new Set(existing.map(x=>x.id));rows=existing.concat(incoming.filter(x=>!ids.has(x.id)));}
+    lsSetAll(c,rows);
+    if(useDb){
+      try{
+        if(mode==='replace'){const keep=new Set(rows.map(x=>x.id));for(const x of existing)if(!keep.has(x.id))await db.collection(c).doc(x.id).delete();}
+        for(const x of rows){const {id,...d}=x;await db.collection(c).doc(id).set(d);}
+      }catch(e){console.warn('No se pudo sincronizar la importación',e);}
+    }
+  }
+  await loadAll();
+  pendingImport=null;closeSettings();
+  groupSession=null;activeRoutine=null;activePlan=null;
+  render();
+  alert('Datos importados correctamente.');
+}
+
 // ---------- INIT ----------
 function setTab(name){currentTab=name;document.querySelectorAll('.tabbar button').forEach(b=>b.classList.toggle('active',b.dataset.tab===name));render();}
 document.querySelectorAll('.tabbar button').forEach(b=>{b.onclick=()=>setTab(b.dataset.tab);});
 (async()=>{
   try{if(window.claude&&window.claude.use){db=await window.claude.use('db');}}catch(e){}
   useDb=!!db;
+  try{if(navigator.storage&&navigator.storage.persist)navigator.storage.persist();}catch(e){}
+  const restored=await tryRestoreMirror();
   await loadAll();
   render();
+  if(restored)setTimeout(()=>alert('Hemos recuperado tus datos desde la copia automática del navegador. Te recomendamos exportar una copia de seguridad desde Ajustes (⚙️).'),300);
 })();
 </script>
 </body>
